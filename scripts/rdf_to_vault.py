@@ -64,6 +64,7 @@ from vault_to_rdf import (
     canonical_keywords,
     context_base,
     disable_network,
+    drop_nulls,
     governing,
     iri_safe,
     load_context,
@@ -255,6 +256,8 @@ def plain_safe(s: str) -> bool:
 
 
 def emit_scalar(v) -> str:
+    if v is None:  # a preserved empty value stays YAML null, never "None"
+        return "null"
     if isinstance(v, Raw):
         return str(v)
     if isinstance(v, bool):
@@ -279,6 +282,8 @@ def emit_frontmatter(fm: dict) -> str:
         k = key if plain_safe(key) else json.dumps(key)
         if isinstance(val, list):
             lines.append(f"{k}: [ " + ", ".join(emit_scalar(v) for v in val) + " ]")
+        elif val is None:
+            lines.append(f"{k}:")  # the author's empty key, kept as written
         else:
             lines.append(f"{k}: {emit_scalar(val)}")
     lines.append("---")
@@ -369,7 +374,8 @@ def scan_existing_notes(vault: Path, ctx: Context, root_base: str,
             warnings.append(f"{path.relative_to(vault)} is a symlink or resolves "
                             f"outside the vault — skipped")
             continue
-        fm = canonical_keywords(parse_frontmatter(path) or {}, ctx)
+        # identity is read with export's rules: an empty `id:` is absent
+        fm = canonical_keywords(drop_nulls(parse_frontmatter(path) or {})[0], ctx)
         minted, base = minted_iri(path, vault, root_base, warnings)
         if "@id" in fm:
             token = str(fm["@id"]).strip()

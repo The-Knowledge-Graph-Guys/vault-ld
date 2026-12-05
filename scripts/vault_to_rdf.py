@@ -339,6 +339,28 @@ def canonical_keywords(fm: dict, ctx: "Context") -> dict:
     return {ctx.aliases.get(k, k): v for k, v in fm.items()}
 
 
+def drop_nulls(fm: dict) -> tuple[dict, list[str]]:
+    """Remove null values from frontmatter; return the cleaned frontmatter and
+    the keys removed. A bare `key:` is YAML null. Frontmatter is YAML-LD
+    (SPEC §1), and JSON-LD expansion ignores a null property value and null
+    list items, so neither yields a triple. A list emptied by that is removed
+    with its key; a list the author wrote empty (`[]`) is left as it is.
+
+    Runs before keyword aliases are resolved, so an empty `type:` can never
+    shadow a filled `@type:`. A null `@id`/`@type` is an error in JSON-LD;
+    when one is left empty by this, the caller treats it as absent and warns
+    rather than aborting the sweep."""
+    out, dropped = {}, []
+    for key, val in fm.items():
+        if isinstance(val, list) and None in val:
+            val = [v for v in val if v is not None] or None
+        if val is None:
+            dropped.append(key)
+            continue
+        out[key] = val
+    return out, dropped
+
+
 def type_values(fm: dict) -> list[str]:
     val = fm.get("@type")
     if val is None:
@@ -474,7 +496,24 @@ def main() -> int:
             continue
         fm = parse_frontmatter(path)
         if fm is not None:
+            fm, nulled = drop_nulls(fm)
             fm = canonical_keywords(fm, ctx)
+            # a null @type/@id is a JSON-LD error; treat it as absent, but say
+            # so — once per keyword, and for @id only if the note is exported
+            warned: set[str] = set()
+            for key in nulled:
+                keyword = ctx.aliases.get(key, key)
+                if keyword in warned or keyword in fm:
+                    continue
+                if keyword == "@type":
+                    warnings.append(f"{path.name}: empty '{key}' treated as absent "
+                                    f"— the note has no type and is not exported")
+                elif keyword == "@id" and "@type" in fm:
+                    warnings.append(f"{path.name}: empty '{key}' treated as absent "
+                                    f"— identity minted from the file name")
+                else:
+                    continue
+                warned.add(keyword)
         if fm is None or "@type" not in fm:
             continue
         layer, expected = locate(path, vault)

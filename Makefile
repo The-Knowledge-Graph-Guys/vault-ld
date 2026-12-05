@@ -6,7 +6,7 @@
 #   make compare     build/ vs rehydratedVaultBuild/ -> graph diff
 #
 #   make roundtrip   runs all four in order
-#   make test        security regression suite (scripts/test_security.py)
+#   make test        regression suites (scripts/test_*.py)
 #   make clean       removes venv-independent outputs
 #
 # The roundtrip targets export with --source (the placement triples that make
