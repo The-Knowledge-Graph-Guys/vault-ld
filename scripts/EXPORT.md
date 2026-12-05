@@ -78,7 +78,10 @@ governing context** — per the scoped-base rule (SPEC §4.2, §4.5):
   (SPEC §4.5);
 - an explicit `id` in frontmatter overrides name-based minting: the value is a
   **full absolute IRI** (`http(s)://…`), used verbatim — this is how two
-  same-named files avoid minting the same IRI.
+  same-named files avoid minting the same IRI;
+- an empty field (`key:` with no value, YAML null) asserts nothing and yields
+  no triple; an empty `id:` falls back to name-based minting and an empty
+  `type:` leaves the note out of the export, each with a warning.
 
 **The default export is a query artifact, not a roundtrip face.** The common
 use of a `.ttl` export is as a read-only engine to query against, so by
