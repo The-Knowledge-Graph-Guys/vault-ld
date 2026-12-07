@@ -25,7 +25,7 @@ pip install rdflib pyyaml
 ## Usage
 
 ```sh
-python scripts/rdf_to_vault.py <vault> <rdf-file>... [--context PATH] [--data-ns IRI] [--nest]
+python scripts/rdf_to_vault.py <vault> <rdf-file>... [--context PATH] [--data-ns IRI] [--nest] [--no-pin]
 ```
 
 Round-trip the bundled example:
@@ -51,6 +51,7 @@ python scripts/rdf_to_vault.py MyVault foreign-ontology.ttl
 | `--context` | `<vault>/context.jsonld` | the root context document; when neither exists, one is **synthesized** from a standard core plus the graph's own namespaces |
 | `--data-ns` | the root context's `@base` | explicit vault-root base for instance subjects (must match the export's); replaces the root `@base` only — a data folder's own `context.jsonld` still governs its subtree. Also the `@base` of a synthesized context |
 | `--nest` | off | organise newly created schema files into hierarchy-derived subfolders instead of the flat canonical layout (see below) |
+| `--no-pin` | off | do not pin the notes this run creates: write an `id` only where the file name would not mint the subject's IRI (see below) |
 
 ## How it decides what goes where
 
@@ -99,9 +100,17 @@ regeneration.
 computes the IRI a forward export would mint for it — the file name alone
 against the governing `@base`, percent-encoded, exactly as the exporter
 mints. File names are chosen by percent-*decoding* the IRI, so an exported
-`Red%20Lentil%20Soup` comes back as `Red Lentil Soup.md`. Only when the
-re-minted IRI differs from the subject's actual IRI does the note get an
+`Red%20Lentil%20Soup` comes back as `Red Lentil Soup.md`. When the
+re-minted IRI differs from the subject's actual IRI, the note gets an
 explicit `id` — the full absolute IRI, which export uses verbatim.
+
+**Created notes are pinned** (SPEC §4.5, §5.5): every note this run creates
+carries the subject's IRI as `id` even when its file name would mint it, so
+renaming the file later leaves the IRI as it was. A note updated in place
+keeps its pinning state: an unpinned note gains no `id` unless the subject's
+IRI requires one, so an in-place regeneration stays a no-op. `--no-pin`
+restores the older behaviour for created notes: an `id` only where the file
+name would not reproduce the IRI.
 
 ## How the frontmatter is built
 

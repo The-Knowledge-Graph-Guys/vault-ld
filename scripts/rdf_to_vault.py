@@ -23,7 +23,9 @@ Fidelity rules honoured (SPEC §5.5, §5.6, §6):
     when the predicate lives in that namespace, the root context otherwise),
   - anything the vault format cannot express (blank nodes, language tags,
     datatype mismatches) is flagged as a warning, never dropped silently,
-  - a note whose frontmatter would not change is not rewritten at all.
+  - a note whose frontmatter would not change is not rewritten at all,
+  - every note this run creates is pinned: its IRI is written as `id` even
+    when the file name would mint it (SPEC §4.5, §5.5); --no-pin opts out.
 
 Usage:
     python scripts/rdf_to_vault.py VAULT schema.ttl data.ttl
@@ -403,6 +405,10 @@ def main() -> int:
                          "the root context's @base only — a data folder's own "
                          "context.jsonld still governs its subtree (default: the root "
                          "context's @base; also the @base of a synthesized context)")
+    ap.add_argument("--no-pin", action="store_true",
+                    help="do not pin the notes this run creates: write an explicit id "
+                         "only where the file name would not mint the subject's IRI "
+                         "(default: every created note is pinned, SPEC §4.5, §5.5)")
     ap.add_argument("--unsafe-allow-network", action="store_true",
                     help="UNSAFE: let rdflib fetch remote documents the RDF references "
                          "(JSON-LD @context, ...) instead of refusing all network I/O. "
@@ -889,6 +895,9 @@ def main() -> int:
         # explicit id whenever name-based minting (SPEC §4.5, as the forward
         # direction performs it — percent-encoded) would not reproduce the
         # subject's IRI. The pin is the full absolute IRI, used verbatim.
+        # A note this run creates is pinned even when its file name mints the
+        # IRI (§5.5), so a later rename keeps its identity; a note updated in
+        # place keeps its pinning state.
         minted, base = minted_iri(path, vault, root_base, warnings)
 
         new_fm: dict = {}
@@ -896,6 +905,8 @@ def main() -> int:
             new_fm["@id"] = iri
         elif "@id" in old_fm and str(old_fm["@id"]).strip() == iri:
             new_fm["@id"] = old_fm["@id"]  # a conforming explicit pin — keep it
+        elif not old_text and not args.no_pin and iri.startswith(("http://", "https://")):
+            new_fm["@id"] = iri
 
         type_vals = sorted(link_for(t) or curie(t) for t in types_of[s])
         if type_vals:
