@@ -16,16 +16,27 @@ A note is schema-layer when its `@type` is a CURIE (owl:Class, skos:Concept, ...
 and instance-layer when its `@type` is a wiki link ("[[Recipe]]"), matching the
 distinction drawn in SPEC §4.6.
 
+With --pin, every participating note that has no explicit id first gets its
+minted IRI written into its frontmatter as `id` (SPEC §4.5, pinning), so a
+later rename or a same-named note leaves its IRI as it was. That is the one
+mode in which this tool writes into the vault.
+
 Usage:
     python scripts/vault_to_rdf.py "Vault-LD Example"
     python scripts/vault_to_rdf.py VAULT --context VAULT/context.jsonld --out-dir build
+    python scripts/vault_to_rdf.py VAULT --pin
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import shutil
 import sys
+import tempfile
+from collections import Counter
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import yaml
@@ -369,6 +380,61 @@ def wikilink_name(token: str) -> str:
     return wikilink_target(token).rsplit("/", 1)[-1]
 
 
+# ---------------------------------------------------------------------------
+# Pinning (SPEC §4.5): write a note's minted IRI into its frontmatter as `id`.
+# The note is untrusted content, and so is the context that supplies both the
+# key (the alias of @id) and the base the IRI is minted under. The line is
+# written so that nothing in either can add a second frontmatter line, and the
+# rest of the file is streamed through byte for byte: the body is never read
+# into memory and never re-serialised.
+# ---------------------------------------------------------------------------
+
+PLAIN_SCALAR_RE = re.compile(r"[A-Za-z][A-Za-z0-9:/._~%#?&=+\-]*")
+
+# Characters RFC 3987 never allows in an IRI: whitespace, controls (C0, DEL,
+# C1, which includes NEL), and the delimiters <>"{}|\^`. A minted IRI that
+# holds one cannot be pinned as a conforming `id`.
+INVALID_IRI_CHARS = re.compile(r'[\s\x00-\x1f\x7f-\x9f<>"{}|\\^`]')
+
+
+def yaml_line_scalar(s: str) -> str:
+    """`s` as a single-line YAML scalar that parses back to exactly `s`: bare
+    when that is unambiguous, else JSON-quoted (a valid YAML double-quoted
+    scalar) with every non-ASCII and control character escaped, so no line
+    break of any kind can reach the file."""
+    if PLAIN_SCALAR_RE.fullmatch(s):
+        try:
+            if yaml.load(s, Loader=FrontmatterLoader) == s:
+                return s
+        except yaml.YAMLError:
+            pass
+    return json.dumps(s, ensure_ascii=True)
+
+
+def write_pin(path: Path, key: str, iri: str) -> None:
+    """Insert `key: iri` as the first line of a note's frontmatter and change
+    nothing else (SPEC §4.5). The note is rewritten through a temporary file
+    in its own folder and swapped in atomically, keeping its permissions.
+    Raises ValueError when the opening delimiter is not a bare '---' line."""
+    with path.open("rb") as src:
+        first = src.readline()
+        if first.rstrip(b"\r\n") != b"---" or not first.endswith(b"\n"):
+            raise ValueError("frontmatter does not open with a bare '---' line")
+        eol = b"\r\n" if first.endswith(b"\r\n") else b"\n"
+        line = f"{yaml_line_scalar(key)}: {yaml_line_scalar(iri)}".encode("ascii") + eol
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".", suffix=".pin")
+        try:
+            with os.fdopen(fd, "wb") as dst:
+                dst.write(first)
+                dst.write(line)
+                shutil.copyfileobj(src, dst)
+            shutil.copymode(path, tmp)
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+
 def locate(path: Path, vault: Path) -> tuple[str, set[str] | None]:
     """Classify a note by its folder location (SPEC §3).
 
@@ -441,6 +507,11 @@ def main() -> int:
                          "the root context's @base only — a data folder's own "
                          "context.jsonld still governs its subtree (default: the root "
                          "context's @base)")
+    ap.add_argument("--pin", action="store_true",
+                    help="before exporting, pin every participating note that has no "
+                         "explicit id: write its minted IRI into its frontmatter as `id` "
+                         "(SPEC §4.5). A note whose minted IRI another note already "
+                         "identifies is reported and left unpinned")
     args = ap.parse_args()
 
     vault: Path = args.vault
@@ -567,6 +638,43 @@ def main() -> int:
                                     f"type for {path.parent.name}/ "
                                     f"(expected one of {sorted(expected)})")
 
+    # ---- Pinning (SPEC §4.5, --pin): freeze each unpinned note's minted IRI
+    # into its frontmatter. A minted IRI that is already another note's
+    # identity is a collision; pinning it would make the collision permanent,
+    # so the note is reported for its author to resolve with an explicit id.
+    if args.pin:
+        holders = Counter(subj for _, _, _, subj, _ in notes)
+        id_key = next((a for a, kw in ctx.aliases.items() if kw == "@id"), "@id")
+        pinned = 0
+        for path, fm, _, subj, _ in notes:
+            if "@id" in fm:
+                continue
+            rel = path.relative_to(vault)
+            if holders[subj] > 1:
+                others = ", ".join(str(p.relative_to(vault)) for p, _, _, s, _ in notes
+                                   if s == subj and p != path)
+                warnings.append(f"not pinned: {rel} mints <{subj}>, which {others} "
+                                f"also identifies — give it an explicit absolute id "
+                                f"(SPEC §4.5)")
+                continue
+            if not str(subj).startswith(("http://", "https://")) or \
+                    INVALID_IRI_CHARS.search(str(subj)):
+                warnings.append(f"not pinned: {rel} mints {json.dumps(str(subj))}, which "
+                                f"is not a valid absolute http(s) IRI (SPEC §4.5)")
+                continue
+            if path.is_symlink() or not within_root(path, vault_root):
+                warnings.append(f"not pinned: {rel} is a symlink or resolves "
+                                f"outside the vault")
+                continue
+            try:
+                write_pin(path, id_key, str(subj))
+            except (OSError, ValueError) as e:
+                warnings.append(f"not pinned: {rel} ({e})")
+                continue
+            fm["@id"] = str(subj)
+            pinned += 1
+        print(f"pinned {pinned} note(s)")
+
     def resolve_iri(token: str) -> URIRef:
         """Resolve a wiki link or CURIE/IRI value to a full IRI (SPEC §4.4.1):
         a path-qualified link selects among same-named notes by matching its
@@ -629,10 +737,13 @@ def main() -> int:
         if args.source:
             _, folder = governing_for(path, layer)
             rel_actual = path.relative_to(folder).as_posix()
+            # an id that differs from the name-minted IRI hides the file name
+            # from the ingester, in either layer, so the path must travel
+            renamed = str(subj) != minted_iri(path, layer)
             if layer == "data":
-                divergent = str(subj) != minted_iri(path, layer) or path.parent != folder
+                divergent = renamed or path.parent != folder
             else:
-                divergent = rel_actual != canonical_rel(path, expected)
+                divergent = renamed or rel_actual != canonical_rel(path, expected)
             if divergent:
                 g.add((subj, VLD_PATH, Literal(rel_actual)))
 

@@ -27,7 +27,7 @@ pip install rdflib pyyaml
 ## Usage
 
 ```sh
-python scripts/vault_to_rdf.py <vault> [--context PATH] [--out-dir DIR] [--schema-ns IRI] [--data-ns IRI] [--source]
+python scripts/vault_to_rdf.py <vault> [--context PATH] [--out-dir DIR] [--schema-ns IRI] [--data-ns IRI] [--source] [--pin]
 ```
 
 Run against the bundled example vault:
@@ -44,6 +44,7 @@ python scripts/vault_to_rdf.py "Vault-LD Example" --out-dir build
 | `--data-ns` | the root context's `@base` | explicit vault-root base for instance subjects; replaces the root `@base` only — a data folder's own `context.jsonld` still governs its subtree |
 | `--schema-ns` | `https://example.org/schema/` | fallback base for a schema folder whose context declares no `@base` |
 | `--source` | off | emit the `vld:path` placement triples that make the export a roundtrip face; without it the output is a lean, read-only query artifact (see below) |
+| `--pin` | off | before exporting, pin every participating note that has no `id`: write its minted IRI into its frontmatter as `id` (SPEC §4.5; see below). The one mode in which the exporter writes into the vault |
 
 ## How it decides what goes where
 
@@ -80,6 +81,26 @@ governing context** — per the scoped-base rule (SPEC §4.2, §4.5):
   **full absolute IRI** (`http(s)://…`), used verbatim — this is how two
   same-named files avoid minting the same IRI.
 
+**`--pin` stores each note's identity in the note** (SPEC §4.5). A
+name-minted IRI changes when the file is renamed, and a later note with the
+same name collides with it. `--pin` writes the IRI each unpinned note mints
+today into its frontmatter as `id`, as the first frontmatter line, under the
+context's alias for `@id`; nothing else in the note changes, and the body is
+streamed through byte for byte. Pinning changes no triple, so the export that
+follows is the one you would have got without it. From then on, renaming the
+file leaves the subject's IRI as it was:
+
+```sh
+python scripts/vault_to_rdf.py MyVault --pin --out-dir build
+# pinned 42 note(s)
+```
+
+A note whose minted IRI another note already identifies is **not pinned**
+and is reported, because the pin would make the collision permanent: give it
+an explicit `id` of its own. A note whose minted IRI is not a valid absolute
+`http(s)` IRI is reported and skipped too. A second `--pin` run pins nothing
+new.
+
 **The default export is a query artifact, not a roundtrip face.** The common
 use of a `.ttl` export is as a read-only engine to query against, so by
 default the output carries the graph's content and nothing else.
@@ -89,7 +110,8 @@ default the output carries the graph's content and nothing else.
 `vld:` namespace `https://github.com/The-Knowledge-Graph-Guys/vault-ld#` —
 for every note whose location the graph
 can't otherwise reconstruct (SPEC §5.4 step 7) — most notes, since identity
-carries no location: every pinned note, every instance not sitting directly in
+carries no location: every note whose `id` differs from the IRI its file name
+mints (a pinned note renamed since, say), every instance not sitting directly in
 its governing context's folder, and every schema note away from the flat
 placement of §5.1 — so ingest can restore every file 1:1. The graph *content*
 is identical either way; `--source` only adds the placement bookkeeping. A

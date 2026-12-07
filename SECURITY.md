@@ -33,7 +33,10 @@ therefore guarantee:
 - **Reads and writes stay inside the vault.** Context references, `vld:path`
   placement hints, and copied context files are rejected if they are
   absolute, contain `..`, or resolve outside the tree they belong to. Notes
-  reached through symlinks are skipped.
+  reached through symlinks are skipped. Export writes into the vault under
+  `--pin` alone, and then only one `id` line per discovered note, through a
+  temporary file in the note's own folder; the rest of the note passes
+  through byte for byte.
 - **Bounded parsing.** Frontmatter is parsed with a YAML SafeLoader variant
   that additionally refuses aliases (no "billion laughs" expansion) and is
   capped at 1 MiB per note — the cap binds *before* the file is read into
@@ -45,7 +48,8 @@ therefore guarantee:
 - **No frontmatter injection.** Every generated YAML key and value is either
   verified to re-parse to exactly itself or emitted quoted, so a hostile IRI
   localname (a newline, a `: `) becomes inert data, never an extra
-  frontmatter line. File stems derived from IRI localnames additionally strip
+  frontmatter line. The same holds for an `id` pin, whose value comes from a
+  context's `@base` and whose key from a context's alias for `@id`. File stems derived from IRI localnames additionally strip
   path separators, control characters, and leading dots (`..` is a path
   step, not a name), and every note write is re-checked against the vault
   root before it happens.

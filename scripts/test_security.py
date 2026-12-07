@@ -12,7 +12,8 @@ Covered guarantees:
   - no network I/O while parsing untrusted RDF or contexts,
   - bounded parsing (frontmatter size cap that binds before the file is in
     memory, YAML alias refusal, context document size cap),
-  - no frontmatter injection through coined term names,
+  - no frontmatter injection through coined term names, or through the
+    context content an `id` pin is built from,
   - refusals fail closed with a warning, never a traceback.
 
 Uses only the standard library (unittest): the security suite must not widen
@@ -48,6 +49,7 @@ from vault_to_rdf import (  # noqa: E402
     read_json_document,
     safe_relative_ref,
     within_root,
+    write_pin,
 )
 
 VLD_PATH = "https://github.com/The-Knowledge-Graph-Guys/vault-ld#path"
@@ -295,11 +297,11 @@ class TestNetworkDisabled(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestIngestContainment(TmpDirTest):
-    def ingest(self, ntriples: str) -> subprocess.CompletedProcess:
+    def ingest(self, ntriples: str, *flags: str) -> subprocess.CompletedProcess:
         rdf = self.tmp / "hostile.nt"
         rdf.write_text(ntriples, encoding="utf-8")
         before = files_under(self.tmp)
-        r = run_tool("rdf_to_vault.py", self.tmp / "vault", rdf, cwd=self.tmp)
+        r = run_tool("rdf_to_vault.py", self.tmp / "vault", rdf, *flags, cwd=self.tmp)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         vault = (self.tmp / "vault").resolve()
         for new in files_under(self.tmp) - before:
@@ -325,17 +327,31 @@ class TestIngestContainment(TmpDirTest):
             f'<https://evil.example/ns/%2e%2e%2fClasses> <{RDF_TYPE}> <http://www.w3.org/2002/07/owl#Class> .\n'
         )
 
+    HOSTILE_KEY_NT = (
+        f'<https://example.org/data/v> <{RDF_TYPE}> <https://example.org/schema/Thing> .\n'
+        f'<https://example.org/data/v> <https://evil.example/ns/inject%0Aid> "payload" .\n'
+    )
+
     def test_hostile_predicate_localname_roundtrips_inert(self):
-        # the coined key must survive as data, not as injected frontmatter
-        self.ingest(
-            f'<https://example.org/data/v> <{RDF_TYPE}> <https://example.org/schema/Thing> .\n'
-            f'<https://example.org/data/v> <https://evil.example/ns/inject%0Aid> "payload" .\n'
-        )
+        # the coined key must survive as data, not as injected frontmatter.
+        # --no-pin: with no legitimate id on the note, any id key is injected.
+        self.ingest(self.HOSTILE_KEY_NT, "--no-pin")
         note = next((self.tmp / "vault").rglob("v.md"))
         fm = parse_frontmatter(note)
         self.assertIsNotNone(fm, "hostile key broke the note's own frontmatter")
         self.assertNotIn("id", fm)
         self.assertNotIn("@id", fm)
+
+    def test_hostile_predicate_localname_cannot_override_the_pin(self):
+        # the same exploit against a pinned note (the default): an injected
+        # line would add a second id key, and YAML keeps the last one
+        self.ingest(self.HOSTILE_KEY_NT)
+        note = next((self.tmp / "vault").rglob("v.md"))
+        fm = parse_frontmatter(note)
+        self.assertIsNotNone(fm, "hostile key broke the note's own frontmatter")
+        self.assertEqual(fm.get("id"), "https://example.org/data/v")
+        self.assertNotIn("@id", fm)
+        self.assertEqual(note.read_text(encoding="utf-8").count("\nid:"), 1)
 
     def test_malformed_root_context_fails_closed(self):
         vault = self.tmp / "vault"
@@ -407,6 +423,86 @@ class TestExportContainment(TmpDirTest):
         }), encoding="utf-8")
         r = self.export(vault)
         self.assertIn("remote context not fetched", r.stderr)
+
+
+class TestPinContainment(TmpDirTest):
+    """--pin is the one mode in which export writes into the vault (SPEC §4.5):
+    one `id` line per note, built from context content an attacker controls
+    (the @base it mints under, the alias it is written under)."""
+
+    def make_vault(self, root_ctx: dict) -> Path:
+        vault = self.tmp / "vault"
+        vault.mkdir()
+        (vault / "context.jsonld").write_text(json.dumps({"@context": root_ctx}),
+                                              encoding="utf-8")
+        (vault / "Note.md").write_text(
+            "---\ntype: https://example.org/schema/Thing\nlabel: fine\n---\n# Body\n",
+            encoding="utf-8")
+        return vault
+
+    def pin(self, vault: Path) -> subprocess.CompletedProcess:
+        r = run_tool("vault_to_rdf.py", vault, "--pin", "--out-dir", self.tmp / "out",
+                     cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def test_hostile_iri_cannot_inject_frontmatter(self):
+        # the pin writer itself, below the tool's refusal of invalid IRIs: a
+        # line break of any kind in the value stays inside one quoted scalar
+        note = self.tmp / "Note.md"
+        for iri in ("https://example.org/\nevil: injected\nNote",
+                    "https://example.org/ evil: injected",
+                    "https://example.org/\x85evil: injected",
+                    'https://example.org/"\nevil: injected'):
+            note.write_text("---\ntype: Thing\n---\n", encoding="utf-8")
+            write_pin(note, "id", iri)
+            fm = parse_frontmatter(note)
+            self.assertIsNotNone(fm, "the pin broke the note's frontmatter")
+            self.assertEqual(set(fm), {"id", "type"})
+            self.assertEqual(fm["id"], iri)
+
+    def test_invalid_minted_iri_not_pinned(self):
+        # a tab: not an IRI character, yet one the Turtle serializer passes,
+        # so the export itself completes and reports the refusal
+        vault = self.make_vault({"@base": "https://example.org/a\tb/", "type": "@type",
+                                 "id": "@id"})
+        r = self.pin(vault)
+        self.assertIn("not pinned: Note.md", r.stderr)
+        self.assertNotIn("id", parse_frontmatter(vault / "Note.md"))
+
+    def test_hostile_alias_cannot_inject_frontmatter(self):
+        alias = "id\nevil: injected"
+        vault = self.make_vault({"@base": "https://example.org/", "type": "@type",
+                                 alias: "@id",
+                                 "label": "http://www.w3.org/2000/01/rdf-schema#label"})
+        self.pin(vault)
+        fm = parse_frontmatter(vault / "Note.md")
+        self.assertIsNotNone(fm, "the pin broke the note's frontmatter")
+        self.assertEqual(set(fm), {alias, "type", "label"})
+        self.assertNotIn("evil", fm)
+
+    def test_symlinked_note_not_pinned(self):
+        secret = self.tmp / "secret.md"
+        original = "---\ntype: https://example.org/schema/Thing\n---\n"
+        secret.write_text(original, encoding="utf-8")
+        vault = self.make_vault({"@base": "https://example.org/", "type": "@type",
+                                 "id": "@id"})
+        os.symlink(secret, vault / "leak.md")
+        self.pin(vault)
+        self.assertEqual(secret.read_text(encoding="utf-8"), original,
+                         "a pin was written through a symlink to outside the vault")
+
+    def test_pin_leaves_the_rest_of_the_file_byte_for_byte(self):
+        vault = self.make_vault({"@base": "https://example.org/", "type": "@type",
+                                 "id": "@id"})
+        rest = (b"type: https://example.org/schema/Thing\r\nlabel: fine\r\n---\r\n"
+                b"# Body\r\n\xe2\x80\xa8 not a line break to YAML here \x00\r\n")
+        (vault / "Note.md").write_bytes(b"---\r\n" + rest)
+        self.pin(vault)
+        self.assertEqual((vault / "Note.md").read_bytes(),
+                         b"---\r\nid: https://example.org/Note\r\n" + rest)
+        self.assertEqual([p.name for p in vault.iterdir() if p.name.endswith(".pin")], [],
+                         "a temporary pin file was left behind")
 
 
 if __name__ == "__main__":
